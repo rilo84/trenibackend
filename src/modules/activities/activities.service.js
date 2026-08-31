@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { config } from '../../config/index.js';
 import { fitnessSyncerClient } from '../../integrations/fitnesssyncer/client.js';
 import { publishActivityCreated } from '../../lib/events.js';
+import { HttpError } from '../../lib/httpClient.js';
 import { logger } from '../../lib/logger.js';
 import {
   fromFitnessSyncerItem,
@@ -72,8 +74,18 @@ export const activitiesService = {
   async syncFromFitnessSyncer(userId) {
     const startDate = await incrementalStartDate(userId);
     const isBackfill = startDate === undefined;
+    // FitnessSyncer 400s with `StartAfterEnd` when `startDate` is past the
+    // window's end — and the end defaults to *its* server clock, which we can't
+    // see. Our `startDate` comes from stored timestamps and this host's clock,
+    // so clock skew between here and FitnessSyncer (or a single future-dated
+    // activity) can push it past their "now". Always send an explicit `endDate`
+    // that is strictly after `startDate`, so their start-vs-end check runs
+    // against values we control rather than their clock.
+    const endDate = isBackfill
+      ? undefined
+      : Math.max(Date.now(), startDate + 1);
     logger.debug(
-      { userId, startDate: startDate ?? null },
+      { userId, startDate: startDate ?? null, endDate: endDate ?? null },
       isBackfill ? 'full sync (nothing stored yet)' : 'incremental sync',
     );
     const { items: sources = [] } = normaliseListResponse(
@@ -89,13 +101,30 @@ export const activitiesService = {
         .toLowerCase();
 
       for (let offset = 0; ; offset += PAGE_SIZE) {
-        const page = normaliseListResponse(
-          await fitnessSyncerClient.listItems(userId, sourceId, {
+        let response;
+        try {
+          response = await fitnessSyncerClient.listItems(userId, sourceId, {
             offset,
             limit: PAGE_SIZE,
             startDate,
-          }),
-        );
+            endDate,
+          });
+        } catch (err) {
+          // A window entirely in FitnessSyncer's future (clock skew) means
+          // "nothing new", not a failure — don't let it 502 the request or
+          // crash the background job. Anything else propagates.
+          if (isStartAfterEnd(err)) {
+            logger.warn(
+              { userId, sourceId, startDate, endDate },
+              'FitnessSyncer rejected the sync window (StartAfterEnd); ' +
+                'treating as no new items — check this host\'s clock vs FitnessSyncer',
+            );
+            break;
+          }
+          throw err;
+        }
+
+        const page = normaliseListResponse(response);
         if (page.items.length === 0) break;
 
         const activities = page.items.map((item) =>
@@ -126,6 +155,37 @@ export const activitiesService = {
       created: createdSummaries,
     };
   },
+
+  /**
+   * Dev-only: synthesise an activity and send it through the same path a real
+   * newly-synced activity takes — persist it, then publish on the event bus so
+   * `/api/activities/stream` fans it out. Exposed via
+   * `POST /api/activities/test-event`, which the controller blocks in
+   * production. Lets you exercise the SSE stream (and the frontend toast)
+   * without waiting for real upstream data.
+   *
+   * @param {string} userId
+   * @param {{ name?: string, type?: string, durationMin?: number,
+   *   durationSec?: number, startedAt?: string }} [overrides]
+   */
+  async emitTestActivity(userId, overrides = {}) {
+    const durationSec =
+      overrides.durationSec ??
+      (overrides.durationMin != null ? overrides.durationMin * 60 : 33 * 60);
+    const activity = {
+      id: `test_${randomUUID()}`,
+      source: 'test',
+      type: overrides.type ?? 'run',
+      startedAt: overrides.startedAt ?? new Date().toISOString(),
+      durationSec,
+      name: overrides.name ?? 'Testaktivitet',
+      raw: { synthetic: true },
+    };
+    await activityRepository.upsertMany(userId, [activity]);
+    publishActivityCreated(userId, activity);
+    logger.info({ userId, id: activity.id }, 'emitted synthetic test activity');
+    return toActivitySummary(activity);
+  },
 };
 
 /**
@@ -136,4 +196,19 @@ function normaliseListResponse(response) {
   if (Array.isArray(response)) return { items: response };
   if (Array.isArray(response?.items)) return { items: response.items };
   return { items: [] };
+}
+
+/**
+ * Does this error look like FitnessSyncer's `400 StartAfterEnd` — the response
+ * when the requested `startDate` sits past the window's end? Matches the
+ * documented `error` code, falling back to the human-readable description in
+ * case the payload shape drifts.
+ */
+function isStartAfterEnd(err) {
+  if (!(err instanceof HttpError) || err.status !== 400) return false;
+  const body = err.responseBody;
+  if (body?.error === 'StartAfterEnd') return true;
+  const text =
+    typeof body === 'string' ? body : (body?.error_description ?? '');
+  return /start date is after end date/i.test(text);
 }

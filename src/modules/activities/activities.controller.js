@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { config } from '../../config/index.js';
 import { ApiError } from '../../lib/ApiError.js';
 import { asyncHandler } from '../../lib/asyncHandler.js';
 import { activitiesService } from './activities.service.js';
@@ -19,6 +20,14 @@ const fromParam = z
 const summaryQuerySchema = z.object({
   from: fromParam,
   type: z.string().min(1).optional(),
+});
+
+const testEventSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  type: z.string().min(1).max(40).optional(),
+  durationMin: z.coerce.number().min(0).max(100_000).optional(),
+  durationSec: z.coerce.number().min(0).max(6_000_000).optional(),
+  startedAt: z.string().datetime({ offset: true }).optional(),
 });
 
 export const activitiesController = {
@@ -58,5 +67,24 @@ export const activitiesController = {
   sync: asyncHandler(async (req, res) => {
     const result = await activitiesService.syncFromFitnessSyncer(req.userId);
     res.status(202).json({ data: result });
+  }),
+
+  // Dev aid: push a synthetic `activity` onto the SSE stream. Invisible in
+  // production (404) so it can't be triggered against a real deployment.
+  testEvent: asyncHandler(async (req, res) => {
+    if (config.isProduction) {
+      throw ApiError.notFound(`Cannot ${req.method} ${req.originalUrl}`);
+    }
+    const parsed = testEventSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw ApiError.badRequest('Invalid test activity', {
+        details: parsed.error.flatten().fieldErrors,
+      });
+    }
+    const activity = await activitiesService.emitTestActivity(
+      req.userId,
+      parsed.data,
+    );
+    res.status(202).json({ data: activity });
   }),
 };

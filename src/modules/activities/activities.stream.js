@@ -34,6 +34,15 @@ events.on(ACTIVITY_CREATED, ({ userId, activity }) => {
   replay.push(entry);
   if (replay.length > REPLAY_BUFFER_SIZE) replay.shift();
   fanout.emit('event', entry);
+  logger.info(
+    {
+      userId,
+      activityId: entry.summary.id,
+      seq: sequence,
+      clients: fanout.listenerCount('event'),
+    },
+    'activity fanned out to SSE clients',
+  );
 });
 
 function writeEvent(res, entry) {

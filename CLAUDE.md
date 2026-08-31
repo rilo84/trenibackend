@@ -129,6 +129,7 @@ npm run format     # prettier --write
 | `GET /api/activities/stream` | SSE; one `activity` event (summary shape) per newly synced activity. |
 | `GET /api/activities/:id` | One activity. |
 | `POST /api/activities/sync` | Trigger an incremental pull from FitnessSyncer (202). |
+| `POST /api/activities/test-event` | **Dev only** (404 in production). Emit a synthetic `activity` on the SSE stream; optional body `{ name, type, durationMin, startedAt }`. |
 
 ### FitnessSyncer specifics (from the developer docs)
 
@@ -138,11 +139,15 @@ npm run format     # prettier --write
 - Data: `GET /providers/sources/` then
   `GET /providers/sources/{id}/items/?startDate&endDate&offset&limit` (limit ≤ 100,
   dates in epoch ms). Scopes: `source_read source_data_activity_read`.
-- `endDate` defaults to "now"; a `startDate` past that returns
-  `400 { error: "StartAfterEnd" }`. The incremental sync therefore starts at
-  `newestStored − SYNC_OVERLAP_MS` (default 48h) and clamps strictly before now
-  — see `incrementalStartDate` in `activities.service.js`. Re-fetched items are
-  deduped by id on write.
+- `endDate` defaults to FitnessSyncer's own server clock; a `startDate` past
+  that returns `400 { error: "StartAfterEnd" }`. The incremental sync starts at
+  `newestStored − SYNC_OVERLAP_MS` (default 48h, see `incrementalStartDate`) and
+  then **always sends an explicit `endDate` = `max(Date.now(), startDate + 1)`**
+  so the start-vs-end check runs against values we control, not a clock we
+  can't see. As a backstop, a `StartAfterEnd` response is caught in
+  `syncFromFitnessSyncer` and treated as "no new items" (logged as a warning —
+  it almost always means this host's clock is ahead of FitnessSyncer's) rather
+  than surfacing as a 502. Re-fetched items are deduped by id on write.
 - `expires_in` is an **absolute** epoch-seconds timestamp, not a duration
   (`toStoredTokens` handles both).
 - **Personal app:** redirect URL is hard-coded to `personal.fitnesssyncer.com`

@@ -403,6 +403,83 @@ export const openapiDocument = {
         },
       },
     },
+
+    // Dev-only helper — omitted from the spec entirely in production, where the
+    // route itself returns 404.
+    ...(config.isProduction
+      ? {}
+      : {
+          '/api/activities/test-event': {
+            post: {
+              tags: ['Activities'],
+              summary: 'Emit a synthetic activity on the SSE stream (dev only)',
+              description:
+                'Development aid: builds a fake activity, stores it, and ' +
+                'publishes it on the event bus exactly as a genuine new sync ' +
+                'would — so it shows up on `/api/activities/stream` (and the ' +
+                "frontend toast) without waiting for real Garmin data. Returns " +
+                '`404` in production.\n\n' +
+                'Every field is optional; the defaults are a 33-minute `run` ' +
+                'starting now, named "Testaktivitet".',
+              requestBody: {
+                required: false,
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        name: { type: 'string', example: 'Morgonpass' },
+                        type: { type: 'string', example: 'strength' },
+                        durationMin: {
+                          type: 'number',
+                          minimum: 0,
+                          example: 45,
+                        },
+                        durationSec: {
+                          type: 'number',
+                          minimum: 0,
+                          description:
+                            'Takes precedence over `durationMin` if both are set.',
+                        },
+                        startedAt: {
+                          type: 'string',
+                          format: 'date-time',
+                          example: '2026-08-31T06:15:00.000Z',
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+              responses: {
+                202: {
+                  description: 'Activity emitted; the summary that was pushed',
+                  content: {
+                    'application/json': {
+                      schema: {
+                        type: 'object',
+                        required: ['data'],
+                        properties: {
+                          data: {
+                            $ref: '#/components/schemas/ActivitySummary',
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+                400: {
+                  description: 'Invalid body',
+                  content: {
+                    'application/json': {
+                      schema: { $ref: '#/components/schemas/Error' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        }),
   },
 
   components: {
